@@ -1,0 +1,105 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NDK_VERSION: 27.2.12479018
+      CMAKE_VERSION: 3.22.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Install SDK components
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKM" --licenses > /dev/null
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" 2>&1 | tee -a build.log
+
+      - name: Fetch dependencies (Dear ImGui, stb_image, fonts, background picture)
+        run: bash scripts/fetch_deps.sh 2>&1 | tee -a build.log
+
+      # The picture comes from a third-party site. Once downloaded it is committed,
+      # so later builds do not depend on that site staying up.
+      - name: Keep the downloaded picture in the repository
+        run: |
+          git add app/src/main/assets/img
+          if git diff --cached --quiet; then
+            echo "The picture is already in the repository"
+          else
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qm "Add the downloaded background picture"
+            git push origin HEAD:main || echo "::warning::Could not push the picture, the next build will try again"
+          fi
+
+      - name: Build release APK
+        run: gradle --no-daemon --stacktrace assembleRelease 2>&1 | tee -a build.log
+
+      - name: Collect APK
+        id: apk
+        run: |
+          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          test -n "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/OrbitUI-${TAG}.apk"
+          ls -la dist
+          unzip -l "dist/OrbitUI-${TAG}.apk" | grep -E "assets/|\.so$" | tee -a build.log
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OrbitUI-apk
+          path: dist/*.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.apk.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/*.apk \
+            --target "$GITHUB_SHA" \
+            --title "Orbit UI $TAG" \
+            --notes "APK for arm64-v8a and armeabi-v7a, Android 7.0+. Landscape only. Signed with a debug key: uninstall the previous build before installing this one."
+          # keep the three newest releases
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | tail -n +4 | while read -r OLD; do
+            gh release delete "$OLD" --yes --cleanup-tag || true
+          done
+
+      - name: Save build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/ci
+          if [ -f build.log ]; then grep -vE "^\s+at |^\s*\.\.\. [0-9]+ more" build.log | tail -n 250 > /tmp/ci/build.log; else echo "no build.log" > /tmp/ci/build.log; fi
+          cd /tmp/ci
+          git init -q -b ci-logs
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build.log
+          git commit -qm "Build log for run ${GITHUB_RUN_NUMBER} (${{ job.status }})"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
